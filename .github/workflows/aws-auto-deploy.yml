@@ -1,0 +1,143 @@
+name: AWS Auto-Build & Deploy Landing
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'design/**'
+  workflow_dispatch:
+
+concurrency:
+  group: aws-deploy-landing
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-3
+  AWS_ROLE_ARN: arn:aws:iam::761103826881:role/mobeeli-github-actions-deploy
+  ECR_REGISTRY: 761103826881.dkr.ecr.ap-southeast-3.amazonaws.com
+  ECR_REPO: mobeeli/landing
+  BUILD_BUCKET: mobeeli-db-backups-761103826881
+  CODEBUILD_PROJECT: mobeeli-docker-builder
+  LIGHTSAIL_HOST: 15.232.122.31
+
+jobs:
+  build-and-deploy:
+    name: Build Once (Jakarta CodeBuild) & Deploy company.mobeeli.com
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Compute immutable short SHA
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::9}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Building landing tag: ${SHORT_SHA}"
+
+      - name: Configure AWS credentials via OIDC (zero static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Package clean source & build via Jakarta CodeBuild (:buildcache)
+        env:
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          STAMP="$(date -u +%Y%m%d%H%M%S)"
+          ZIP_FILE="/tmp/landing-${SHORT_SHA}-${STAMP}.zip"
+          S3_KEY="build-sources/ci-landing-${SHORT_SHA}-${STAMP}.zip"
+          IMG="${ECR_REGISTRY}/${ECR_REPO}"
+
+          zip -qr "$ZIP_FILE" . \
+            -x '.git/*' 'node_modules/*' '.next/*' '.vercel/*' '.env' '.env.*' 'tmp/*' 'design/*' 'design_handoff_*/*' '*.log' '*.DS_Store'
+          ls -lh "$ZIP_FILE"
+
+          aws s3 cp "$ZIP_FILE" "s3://${BUILD_BUCKET}/${S3_KEY}" \
+            --region "$AWS_REGION" --sse AES256 --only-show-errors
+          rm -f "$ZIP_FILE"
+
+          BUILDSPEC="$(printf '%s\n' \
+            'version: 0.2' \
+            'phases:' \
+            '  pre_build:' \
+            '    commands:' \
+            "      - aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REGISTRY}" \
+            '      - docker buildx create --name mobeeli-builder --driver docker-container --use || docker buildx use mobeeli-builder' \
+            '  build:' \
+            '    commands:' \
+            "      - docker buildx build -f Dockerfile.aws --build-arg NEXT_PUBLIC_SITE_URL=\"https://company.mobeeli.com\" --cache-from type=registry,ref=${IMG}:buildcache --cache-to type=registry,ref=${IMG}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true -t ${IMG}:latest -t ${IMG}:${SHORT_SHA} --push ." \
+            '  post_build:' \
+            '    commands:' \
+            "      - echo \"DONE landing (${SHORT_SHA})\""
+          )"
+
+          START_JSON="$(mktemp)"
+          trap 'rm -f "$START_JSON"' EXIT
+          jq -n \
+            --arg project "$CODEBUILD_PROJECT" \
+            --arg loc "${BUILD_BUCKET}/${S3_KEY}" \
+            --arg spec "$BUILDSPEC" \
+            '{projectName: $project, sourceLocationOverride: $loc, buildspecOverride: $spec, computeTypeOverride: "BUILD_GENERAL1_MEDIUM"}' > "$START_JSON"
+
+          BUILD_ID="$(aws codebuild start-build --region "$AWS_REGION" --cli-input-json "file://${START_JSON}" --query 'build.id' --output text)"
+          echo "Started Jakarta CodeBuild: ${BUILD_ID}"
+
+          while true; do
+            INFO="$(aws codebuild batch-get-builds --region "$AWS_REGION" --ids "$BUILD_ID" --query 'builds[0].[buildStatus,currentPhase]' --output text)"
+            STATUS="$(echo "$INFO" | awk '{print $1}')"
+            PHASE="$(echo "$INFO" | awk '{print $2}')"
+            echo "[$(date -u +%H:%M:%S)] CodeBuild status=${STATUS} phase=${PHASE}"
+            if [ "$STATUS" = "SUCCEEDED" ]; then
+              break
+            elif [ "$STATUS" != "IN_PROGRESS" ]; then
+              echo "::error::Jakarta CodeBuild failed with status=${STATUS} (buildId=${BUILD_ID})"
+              exit 1
+            fi
+            sleep 8
+          done
+
+      - name: Deploy exact SHA to company.mobeeli.com via restricted CI SSH gate
+        env:
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$(mktemp)"
+          KNOWN_HOSTS="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" "$KNOWN_HOSTS"' EXIT
+
+          aws ssm get-parameter --region "$AWS_REGION" --name "/mobeeli/ci/lightsail-deploy-ssh-key" --with-decryption --query "Parameter.Value" --output text > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          aws ssm get-parameter --region "$AWS_REGION" --name "/mobeeli/ci/lightsail-host-key" --query "Parameter.Value" --output text > "$KNOWN_HOSTS"
+
+          ssh -i "$KEY_FILE" \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$KNOWN_HOSTS" \
+            -o ConnectTimeout=15 \
+            "ubuntu@${LIGHTSAIL_HOST}" "landing ${SHORT_SHA}"
+
+      - name: Verify https://company.mobeeli.com/
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 12); do
+            STATUS="$(curl -sS -o /dev/null -w '%{http_code}' https://company.mobeeli.com/ || true)"
+            if [ "$STATUS" = "200" ]; then
+              echo "company.mobeeli.com healthy (HTTP 200) on attempt ${i}"
+              exit 0
+            fi
+            echo "Attempt ${i}/12 returned HTTP ${STATUS}; retrying in 4s..."
+            sleep 4
+          done
+          echo "::error::https://company.mobeeli.com/ did not return HTTP 200 after 48s"
+          exit 1
